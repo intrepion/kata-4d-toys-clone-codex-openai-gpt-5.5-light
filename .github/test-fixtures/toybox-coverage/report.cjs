@@ -60,24 +60,85 @@ afterAll(() => writeFileSync(process.env.TOYBOX_COVERAGE_COUNTERS + '/unit.json'
   await expect(page.getByTestId("debug-toggle")).toHaveText("Show Debug");
   expect(consoleErrors).toEqual([]);`);
   fs.appendFileSync(locate(spec), `
+test("resize redraws, reset restores the selected toy, and invalid selections fail explicitly", async ({page}) => {
+  await page.goto("/src/vite-entry.html");
+  await page.getByTestId("debug-toggle").click();
+  await page.getByTestId("offset-slider").fill("0.75");
+  await page.getByTestId("rotate-xw").click();
+  await page.getByTestId("reset-selected").click();
+  await expect(page.getByTestId("offset-slider")).toHaveValue("0");
+  await expect(page.getByTestId("xw-rotation")).toHaveText("0.00");
+  const canvas = page.locator("#toybox-canvas");
+  const width = await canvas.evaluate(el => el.width);
+  await page.setViewportSize({width:960,height:720});
+  await expect.poll(() => canvas.evaluate(el => el.width)).not.toBe(width);
+
+  const toy = page.getByRole("button", {name:"Tesseract"});
+  await toy.evaluate(el => delete el.dataset.toy);
+  await toy.click();
+  await expect(page.getByTestId("selected-toy")).toHaveText("Hypersphere");
+  const failure = page.waitForEvent("pageerror");
+  await toy.evaluate(el => {el.dataset.toy = "unknown-fixture";});
+  await toy.click();
+  expect((await failure).message).toContain("Unknown selected toy: unknown-fixture");
+});
+
+for (const scenario of [
+  ["missing app shell", "#app", "App root is missing."],
+  ["missing required control", "#reset-selected", "Toybox controls are missing."],
+  ["unavailable WebGL", null, "WebGL is unavailable."],
+]) {
+  test(scenario[0] + " fails with a clear diagnostic", async ({page}) => {
+    await page.addInitScript(selector => {
+      if (selector) {
+        const query = Document.prototype.querySelector;
+        Document.prototype.querySelector = function (value) {
+          return value === selector ? null : query.call(this,value);
+        };
+      } else {
+        const getContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+          return kind === "webgl" || kind === "webgl2" ? null : getContext.call(this,kind,...rest);
+        };
+      }
+    },scenario[1]);
+    const failure = page.waitForEvent("pageerror");
+    await page.goto("/src/vite-entry.html");
+    expect((await failure).message).toBe(scenario[2]);
+    if (!scenario[1]) await expect(page.getByRole("alert")).toContainText("WebGL is required");
+  });
+}
+
 import { writeFileSync } from 'node:fs';
 test.afterEach(async ({page}, info) => {
   if (info.status !== 'passed') return;
   const data = await page.evaluate(() => globalThis.__coverage__);
   expect(data).toBeTruthy();
-  writeFileSync(process.env.TOYBOX_COVERAGE_COUNTERS + '/browser.json', JSON.stringify(data));
+  writeFileSync(process.env.TOYBOX_COVERAGE_COUNTERS + '/browser-' + info.title.replace(/[^a-z0-9]+/gi,'-') + '.json', JSON.stringify(data));
 });
 `);
   replace('playwright.config.ts', '    trace: "on-first-retry"', `    trace: "off",
     launchOptions: {
       executablePath: process.env.TOYBOX_CHROMIUM || undefined,
-      args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+      args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--mute-audio"]
     }`);
   run('vitest/vitest.mjs', ['run']);
   run('@playwright/test/cli.js', ['test','hypersphere.spec.ts','--workers','1','--reporter','line']);
-  for (const file of ['unit.json','browser.json']) map.merge(JSON.parse(fs.readFileSync(path.join(temp,file),'utf8')));
+  const reports = fs.readdirSync(temp).filter(name=>name.startsWith('browser-') && name.endsWith('.json'));
+  assert.equal(reports.length,5,'all browser scenarios must produce coverage');
+  for (const file of ['unit.json',...reports]) {
+    const counters=JSON.parse(fs.readFileSync(path.join(temp,file),'utf8'));
+    assert.ok(Object.keys(counters).length>0,'coverage was collected: '+file);
+    for(const [name,data] of Object.entries(counters)){
+      assert.ok(scope.includes(name),'authored source only');
+      const baseline=map.fileCoverageFor(name).data;
+      for(const key of ['statementMap','fnMap','branchMap'])assert.equal(JSON.stringify(data[key]),JSON.stringify(baseline[key]),name+' '+key);
+    }
+    map.merge(counters);
+  }
   assert.deepEqual(map.files().sort(), scope);
   const {lines,branches}=map.getCoverageSummary().data;
+  if (process.argv[2]) fs.writeFileSync(path.resolve(process.argv[2]), JSON.stringify(map.toJSON()));
   console.log(JSON.stringify({scope,lines,branches},null,2));
 } finally {
   fs.rmSync(temp,{recursive:true,force:true});
